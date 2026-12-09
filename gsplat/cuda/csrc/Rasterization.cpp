@@ -502,7 +502,9 @@ RasterizeToPixels3DGSBwdResult rasterize_to_pixels_3dgs_bwd(
     int64_t tile_size,
     bool absgrad,
     const RasterizeToPixels3DGSGrad &grad,
-    bool compute_v_backgrounds
+    bool compute_v_backgrounds,
+    double min_contribution,
+    double min_transmittance
 )
 {
     DEVICE_GUARD(means2d);
@@ -555,6 +557,8 @@ RasterizeToPixels3DGSBwdResult rasterize_to_pixels_3dgs_bwd(
         last_ids,
         v_render_colors,
         v_render_alphas,
+        static_cast<float>(min_contribution),
+        static_cast<float>(min_transmittance),
         as_optional_tensor(v_means2d_abs),
         v_means2d,
         v_conics,
@@ -878,7 +882,9 @@ std::tuple<at::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Ten
         // gradients of outputs
         const at::Tensor &v_render_colors, // [..., image_height, image_width, channels]
         const at::Tensor &v_render_alphas, // [..., image_height, image_width, 1]
-        bool compute_v_backgrounds
+        bool compute_v_backgrounds,
+        double min_contribution,
+        double min_transmittance
     )
 {
     DEVICE_GUARD(means2d);
@@ -927,6 +933,8 @@ std::tuple<at::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Ten
         last_ids,
         v_render_colors,
         v_render_alphas,
+        static_cast<float>(min_contribution),
+        static_cast<float>(min_transmittance),
         absgrad ? c10::optional<at::Tensor>(v_means2d_abs) : c10::nullopt,
         v_means2d,
         v_conics,

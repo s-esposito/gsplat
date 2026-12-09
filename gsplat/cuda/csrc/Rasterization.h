@@ -163,6 +163,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     // gradients of outputs
     const at::Tensor v_render_colors, // [..., image_height, image_width, 3]
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
+    const float min_contribution,     // drop contributions with alpha*T below this (0: exact)
+    const float min_transmittance,    // drop contributions with T in front below this (0: exact)
     // outputs
     at::optional<at::Tensor> v_means2d_abs, // [..., N, 2] or [nnz, 2]
     at::Tensor v_means2d,                   // [..., N, 2] or [nnz, 2]
@@ -192,6 +194,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
     // gradients of outputs
     const at::Tensor v_render_colors, // [..., image_height, image_width, 3]
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
+    const float min_contribution,     // drop contributions with alpha*T below this (0: exact)
+    const float min_transmittance,    // drop contributions with T in front below this (0: exact)
     // outputs
     at::optional<at::Tensor> v_means2d_abs, // [..., N, 2] or [nnz, 2]
     at::Tensor v_means2d,                   // [..., N, 2] or [nnz, 2]

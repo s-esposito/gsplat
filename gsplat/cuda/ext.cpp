@@ -1085,7 +1085,8 @@ TORCH_LIBRARY(gsplat, m)
         "rasterize_to_pixels_3dgs_bwd(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "
         "backgrounds, Tensor? masks, Tensor tile_offsets, Tensor flatten_ids, Tensor render_alphas, Tensor last_ids, "
         "int image_width, int image_height, int tile_size, bool absgrad, Tensor v_render_colors, Tensor "
-        "v_render_alphas, bool compute_v_backgrounds) -> (Tensor?, Tensor, Tensor, Tensor, Tensor, Tensor?)"
+        "v_render_alphas, bool compute_v_backgrounds, float min_contribution=0.0, float min_transmittance=0.0) -> (Tensor?, "
+        "Tensor, Tensor, Tensor, Tensor, Tensor?)"
     );
     m.def(
         "rasterize_to_pixels_sparse(Tensor means2d, Tensor conics, Tensor colors, Tensor opacities, Tensor? "

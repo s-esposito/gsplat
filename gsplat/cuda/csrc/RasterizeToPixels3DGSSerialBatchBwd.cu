@@ -66,6 +66,10 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const scalar_t *__restrict__ v_render_colors, // [..., image_height,
                                                   // image_width, CDIM]
     const scalar_t *__restrict__ v_render_alphas, // [..., image_height, image_width, 1]
+    // drop a pixel's contribution to a Gaussian's gradients when its blending weight alpha*T is below
+    // min_contribution, or when the transmittance T in front of the Gaussian is below min_transmittance (0: exact)
+    const float min_contribution,
+    const float min_transmittance,
     // grad inputs
     vec2 *__restrict__ v_means2d_abs,  // [..., N, 2] or [nnz, 2]
     vec2 *__restrict__ v_means2d,      // [..., N, 2] or [nnz, 2]
@@ -225,6 +229,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             vec2 v_xy_local         = {0.f, 0.f};
             vec2 v_xy_abs_local     = {0.f, 0.f};
             float v_opacity_local   = 0.f;
+            bool contributes        = false;
             // initialize everything to 0, only set if the lane is valid
             if(valid)
             {
@@ -233,6 +238,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 T               *= ra;
                 // update v_rgb for this gaussian
                 const float fac  = alpha * T;
+                contributes      = fac >= min_contribution && T >= min_transmittance;
 #    pragma unroll
                 for(uint32_t k = 0; k < CDIM; ++k)
                 {
@@ -281,6 +287,25 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 {
                     buffer[k] += rgbs_batch[t * CDIM + k] * fac;
                 }
+            }
+            // A dropped contribution (alpha*T < min_contribution or T < min_transmittance) still updated T and the
+            // colour behind above, so the other Gaussians' gradients are unaffected. With both thresholds 0 every valid
+            // lane contributes.
+            if(!contributes)
+            {
+#    pragma unroll
+                for(uint32_t k = 0; k < CDIM; ++k)
+                {
+                    v_rgb_local[k] = 0.f;
+                }
+                v_conic_local   = {0.f, 0.f, 0.f};
+                v_xy_local      = {0.f, 0.f};
+                v_xy_abs_local  = {0.f, 0.f};
+                v_opacity_local = 0.f;
+            }
+            if(!warp.any(contributes))
+            {
+                continue;
             }
             warpSum<CDIM>(v_rgb_local, warp);
             warpSum(v_conic_local, warp);
@@ -343,6 +368,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     // gradients of outputs
     const at::Tensor v_render_colors, // [..., image_height, image_width, 3]
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
+    const float min_contribution,
+    const float min_transmittance,
     // outputs
     at::optional<at::Tensor> v_means2d_abs, // [..., N, 2] or [nnz, 2]
     at::Tensor v_means2d,                   // [..., N, 2] or [nnz, 2]
@@ -421,6 +448,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
                 last_ids.const_data_ptr<int32_t>(),
                 v_render_colors.const_data_ptr<float>(),
                 v_render_alphas.const_data_ptr<float>(),
+                min_contribution,
+                min_transmittance,
                 v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>()) : nullptr,
                 reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
                 reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
@@ -454,6 +483,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
     // gradients of outputs
     const at::Tensor v_render_colors, // [..., image_height, image_width, 3]
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
+    const float min_contribution,
+    const float min_transmittance,
     // outputs
     at::optional<at::Tensor> v_means2d_abs, // [..., N, 2] or [nnz, 2]
     at::Tensor v_means2d,                   // [..., N, 2] or [nnz, 2]
@@ -540,6 +571,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernels(
                     last_ids.const_data_ptr<int32_t>(),
                     v_render_colors.const_data_ptr<float>(),
                     v_render_alphas.const_data_ptr<float>(),
+                    min_contribution,
+                    min_transmittance,
                     v_means2d_abs.has_value() ? reinterpret_cast<vec2 *>(v_means2d_abs.value().data_ptr<float>())
                                               : nullptr,
                     reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),

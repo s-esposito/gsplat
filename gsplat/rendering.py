@@ -44,6 +44,7 @@ from .cuda._wrapper import (
     isect_tiles_lidar,
     _make_lazy_cuda_func,
     _make_lazy_cuda_obj,
+    call_with_backward_thresholds,
     rasterize_to_pixels,
     rasterize_to_pixels_eval3d,
     rasterize_to_pixels_eval3d_extra,
@@ -287,6 +288,8 @@ def rasterization(
         int
     ] = None,  # Currently only None or 3 is accepted.
     renderer_config: Optional[RendererConfig] = None,
+    backward_min_contribution: float = 0.0,
+    backward_min_transmittance: float = 0.0,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -434,6 +437,17 @@ def rasterization(
         absgrad: If true, the absolute gradients of the projected 2D means
             will be computed during the backward pass, which could be accessed by
             `meta["means2d"].absgrad`. Default is False.
+        backward_min_contribution: In the backward pass, drop a pixel's contribution to a
+            Gaussian's gradients when its blending weight alpha*T is below this value, which
+            skips its reduction and atomics (faster, approximate). The colour, mean and
+            covariance gradients of a dropped contribution scale with alpha*T, but the opacity
+            gradient scales with alpha*T / opacity, so low-opacity Gaussians lose most of it.
+            A Gaussian whose every contribution is dropped gets zero gradients. Default is 0
+            (exact gradients).
+        backward_min_transmittance: In the backward pass, drop a pixel's contribution to a
+            Gaussian's gradients when the transmittance T in front of the Gaussian is below this
+            value (the hidden tail). Unlike backward_min_contribution, every gradient term of a
+            dropped contribution, opacity included, is bounded by T. Default is 0 (exact gradients).
         rasterize_mode: The rasterization mode. Supported modes are "classic" and
             "antialiased". Default is "classic".
         channel_chunk: The number of channels to render in one go. Default is 32.
@@ -603,7 +617,10 @@ def rasterization(
         tile_width,
         tile_height,
         last_ids,
-    ) = _make_lazy_cuda_func("rasterization_3dgs")(
+    ) = call_with_backward_thresholds(
+        backward_min_contribution,
+        backward_min_transmittance,
+        _make_lazy_cuda_func("rasterization_3dgs"),
         means.contiguous(),
         covars.contiguous() if covars is not None else None,
         quats.contiguous() if quats is not None else None,

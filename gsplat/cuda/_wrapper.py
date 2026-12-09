@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextvars
 import functools
 import types
 import warnings
@@ -2275,6 +2276,22 @@ def rasterize_top_contributing_gaussian_ids_sparse(
     )
 
 
+# Thresholds for the rasterize-to-pixels backward: a pixel's contribution to a Gaussian's gradients is dropped when
+# its blending weight alpha*T is below min_contribution, or when the transmittance T in front of the Gaussian is
+# below min_transmittance (0, 0: exact gradients). Recorded per rasterize call at forward time (see
+# RegisterRasterizeToPixels3DGS.setup_context), so they only affect the renders made while they are set.
+_BACKWARD_THRESHOLDS = contextvars.ContextVar("gsplat_backward_thresholds", default=(0.0, 0.0))
+
+
+def call_with_backward_thresholds(min_contribution: float, min_transmittance: float, fn: Callable, *args):
+    """fn(*args) with the rasterize ops it runs recording these backward thresholds."""
+    token = _BACKWARD_THRESHOLDS.set((float(min_contribution), float(min_transmittance)))
+    try:
+        return fn(*args)
+    finally:
+        _BACKWARD_THRESHOLDS.reset(token)
+
+
 class RegisterRasterizeToPixels3DGS:
     """Python autograd hooks for the gsplat::rasterize_to_pixels_3dgs op."""
 
@@ -2305,6 +2322,7 @@ class RegisterRasterizeToPixels3DGS:
         ctx.height = image_height
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
+        ctx.min_contribution, ctx.min_transmittance = _BACKWARD_THRESHOLDS.get()
         ctx.save_for_backward(
             means2d,
             conics,
@@ -2363,6 +2381,8 @@ class RegisterRasterizeToPixels3DGS:
             ctx.needs_input_grad[
                 4
             ],  # compute_v_backgrounds (backgrounds is input index 4)
+            ctx.min_contribution,
+            ctx.min_transmittance,
         )
         # The abs gradient is not a returned input grad; surface it by filling the
         # saved means2d.absgrad holder in place.
