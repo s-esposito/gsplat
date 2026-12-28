@@ -2,6 +2,7 @@
 // gradients of the parameters. InstantGS joins the same steps with its loss and Adam in trainingForward and
 // backwardAndApplyAdam (tensors.cpp).
 #include <ATen/ops/empty.h>
+#include <ATen/ops/from_blob.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/csrc/utils/pybind.h>
@@ -120,6 +121,17 @@ struct Renderer
 		return pixels;
 	}
 
+	// Which Gaussians each view of the last draw kept: [B, ceil(P / 32)] words, bit i % 32 of word i / 32
+	at::Tensor visibility()
+	{
+		TORCH_CHECK(pixels.defined(), "nothing drawn yet");
+		const c10::cuda::CUDAGuard guard(background.device());
+		const int64_t B = (int64_t)tan_x.size(), P = parameters.xyz.size(0);
+		const auto* const words = CudaRasterizer::geometryVisibilityWords(
+			reinterpret_cast<char*>(scratch.geom.data_ptr()), (size_t)(B * P));
+		return at::from_blob(const_cast<uint32_t*>(words), {B, visibilityWords(P)}, background.options().dtype(at::kInt)).clone();
+	}
+
 	// The loss's gradient of the last draw's pixels, in their layout and times pixelGradientScale(H * W)
 	std::vector<at::Tensor> backward(const at::Tensor& pixel_grads)
 	{
@@ -178,6 +190,7 @@ void bindRenderer(py::module_& m)
 		.def(py::init<const at::Tensor&, float, float>(), py::arg("background"), py::arg("compact_box_mult"),
 			py::arg("depth_scale"))
 		.def("forward", &Renderer::forward)
+		.def("visibility", &Renderer::visibility)
 		.def("backward", &Renderer::backward);
 }
 }

@@ -56,6 +56,7 @@ def test_matches_gsplat(views, sh_degree, background):
     theirs, their_grads = image_and_grads(gsplat_render, gaussians, weight)
     assert ours.shape == (views, 3, H, W)
     assert (ours - theirs).abs().mean() < 2e-3
+    assert renderer.visibility().shape == (views, len(gaussians[0]))
     for name, x, y in zip(("means", "quats", "scales", "opacities", "sh"), our_grads, their_grads):
         assert F.cosine_similarity(x.flatten(), y.flatten(), 0) > 0.999, name
         assert abs(x.norm() / y.norm() - 1) < 0.02, name

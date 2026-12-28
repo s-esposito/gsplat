@@ -10,9 +10,8 @@ class Renderer:
     """Renders batches of up to 8 views of raw Gaussians, differentiable with respect to the Gaussians.
 
     It keeps the state of its last draw only: call backward before the next render and before changing the Gaussians in
-    place. As in InstantGS's training, SH
-    bands 1 to 3 are rounded to 8 bits, no gradient goes through the opacity's compensation for the pixel filter, and
-    InstantGS's near plane (0.2) and pixel filter (a variance of 0.1) are fixed.
+    place. As in InstantGS's training, SH bands 1 to 3 are rounded to 8 bits, no gradient goes through the opacity's
+    compensation for the pixel filter, and InstantGS's near plane (0.2) and pixel filter (a variance of 0.1) are fixed.
 
     Args:
         background: [3]. compact_box_mult: how far a Gaussian's box reaches, 0.25 in InstantGS's Mip-NeRF 360 settings.
@@ -38,7 +37,14 @@ class Renderer:
         tan_x, tan_y = (width / (2 * focal_and_centre[0])).tolist(), (height / (2 * focal_and_centre[1])).tolist()
         centres = -(viewmats[:, :3, :3].transpose(1, 2) @ viewmats[:, :3, 3:])[..., 0]
         cameras = (viewmats.transpose(1, 2).contiguous(), centres.contiguous(), tan_x, tan_y, width, height, sh_degree)
+        self._points = len(means)
         return _Render.apply(self, cameras, means, quats, scales, opacities, sh)
+
+    def visibility(self) -> Tensor:
+        """[V, N] bool: the Gaussians each view of the last draw kept, neither culled nor off the image."""
+        words = self._engine.visibility()
+        bits = (words[..., None] >> torch.arange(32, dtype=torch.int32, device=words.device)) & 1
+        return bits.bool().flatten(1)[:, :self._points]
 
 
 class _Render(torch.autograd.Function):
