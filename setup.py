@@ -39,6 +39,7 @@ URL = "https://github.com/nerfstudio-project/gsplat"
 
 BUILD_NO_CUDA = os.getenv("BUILD_NO_CUDA", "0") == "1"
 BUILD_EXPERIMENTAL = os.getenv("BUILD_EXPERIMENTAL", "1") == "1"
+BUILD_INSTANTGS = os.getenv("BUILD_INSTANTGS", "0") == "1"
 
 
 def _read_config_variable(name: str) -> str:
@@ -234,8 +235,34 @@ def get_extensions():
         extra_link_args=params.extra_ldflags,
     )
 
+    extensions = [gsplat_ext]
+
+    # --- InstantGS's training engine (gsplat/instantgs/README.md) ---
+    if BUILD_INSTANTGS:
+        csrc = os.path.join("gsplat", "instantgs", "csrc")
+        sources = glob.glob(os.path.join(csrc, "**", "*.c[pu]*"), recursive=True)
+        extensions.append(
+            CUDAExtension(
+                "gsplat.instantgs._instantgs",
+                sources=sorted(s for s in sources if s.endswith((".cpp", ".cu"))),
+                include_dirs=[os.path.join(setup_dir, csrc)],
+                # The flags of InstantGS's own setup.py
+                extra_compile_args={
+                    "cxx": [
+                        "-O3",
+                        "-D__CUDA_NO_HALF_OPERATORS__",
+                        "-D__CUDA_NO_HALF_CONVERSIONS__",
+                        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                        "-D__CUDA_NO_HALF2_OPERATORS__",
+                        "-ffp-contract=off",
+                    ],
+                    "nvcc": ["-O3"],
+                },
+            )
+        )
+
     if not BUILD_EXPERIMENTAL:
-        return [gsplat_ext]
+        return extensions
 
     # --- experimental Inference render extension ---
     inference_build = _load_build_module(
@@ -259,7 +286,7 @@ def get_extensions():
         extra_link_args=inference_params.extra_ldflags,
     )
 
-    return [gsplat_ext, inference_ext]
+    return extensions + [inference_ext]
 
 
 def _setup():
@@ -309,6 +336,7 @@ def _setup():
                 "render/kernels/cuda/csrc/*",
                 "render/kernels/cuda/csrc/gaussian_inference/*",
             ],
+            "gsplat.instantgs": ["LICENSE", "README.md"],
         },
         # We keep include_package_data=True so MANIFEST.in stays authoritative
         # for what lands in the sdist, while the explicit package_data above
