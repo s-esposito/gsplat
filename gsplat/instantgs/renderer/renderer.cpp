@@ -183,8 +183,11 @@ struct Renderer
 	}
 };
 
+void bindL1Ssim(py::module_& m);  // l1_ssim.cu
+
 void bindRenderer(py::module_& m)
 {
+	bindL1Ssim(m);
 	m.def("pixel_gradient_scale", &pixelGradientScale);
 	py::class_<Renderer>(m, "Renderer")
 		.def(py::init<const at::Tensor&, float, float>(), py::arg("background"), py::arg("compact_box_mult"),
