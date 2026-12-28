@@ -239,13 +239,16 @@ def get_extensions():
 
     # --- InstantGS's training engine (gsplat/instantgs/README.md) ---
     if BUILD_INSTANTGS:
-        csrc = os.path.join("gsplat", "instantgs", "csrc")
-        sources = glob.glob(os.path.join(csrc, "**", "*.c[pu]*"), recursive=True)
+        root = os.path.join("gsplat", "instantgs")
+        csrc = os.path.join(root, "csrc")
+        sources = set(glob.glob(os.path.join(root, "**", "*.c[pu]*"), recursive=True))
+        # Compiled as part of renderer/gradients.cu, which includes it
+        sources.remove(os.path.join(csrc, "rasterizer", "backward_step.cu"))
         extensions.append(
             CUDAExtension(
                 "gsplat.instantgs._instantgs",
                 sources=sorted(s for s in sources if s.endswith((".cpp", ".cu"))),
-                include_dirs=[os.path.join(setup_dir, csrc)],
+                include_dirs=[os.path.join(setup_dir, csrc), os.path.join(setup_dir, root)],
                 # The flags of InstantGS's own setup.py
                 extra_compile_args={
                     "cxx": [

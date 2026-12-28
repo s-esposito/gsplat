@@ -11,4 +11,5 @@ recursive-include gsplat/sensors/kernels/cuda *
 recursive-include gsplat/scene/kernels/cuda *
 recursive-include gsplat/experimental/render/kernels/cuda *
 recursive-include gsplat/instantgs/csrc *
+recursive-include gsplat/instantgs/renderer *
 include gsplat/instantgs/LICENSE gsplat/instantgs/README.md

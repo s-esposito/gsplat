@@ -12,6 +12,7 @@ void bindCameraUpload(py::module_& camera_upload);
 void bindMetricImages(py::module_& image_ops, py::module_& device);
 void bindModelParameters(py::module_& gaussian_model);
 void bindTrainingStorage(py::module_& gaussian_model);
+void bindRenderer(py::module_& m);  // gsplat: ../renderer
 }
 
 using namespace instantgs;
@@ -32,4 +33,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
   bindMetricImages(image_ops, device);
   bindRenderState(m);
   bindTrainingState(m);
+  bindRenderer(m);
 }

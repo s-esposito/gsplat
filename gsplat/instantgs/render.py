@@ -1,0 +1,64 @@
+"""InstantGS's renderer with gradients, without its training loop."""
+
+import torch
+from torch import Tensor
+
+from . import _instantgs
+
+
+class Renderer:
+    """Renders batches of up to 8 views of raw Gaussians, differentiable with respect to the Gaussians.
+
+    It keeps the state of its last draw only: call backward before the next render and before changing the Gaussians in
+    place. As in InstantGS's training, SH
+    bands 1 to 3 are rounded to 8 bits, no gradient goes through the opacity's compensation for the pixel filter, and
+    InstantGS's near plane (0.2) and pixel filter (a variance of 0.1) are fixed.
+
+    Args:
+        background: [3]. compact_box_mult: how far a Gaussian's box reaches, 0.25 in InstantGS's Mip-NeRF 360 settings.
+        depth_scale: the scene's extent. It sets the precision of the depth sorting.
+    """
+
+    def __init__(self, background=(0.0, 0.0, 0.0), compact_box_mult: float = 0.25, depth_scale: float = 1.0):
+        self._engine = _instantgs.Renderer(torch.tensor(background, dtype=torch.float32), compact_box_mult, depth_scale)
+        self._draws = 0
+
+    def __call__(self, means: Tensor, quats: Tensor, scales: Tensor, opacities: Tensor, sh: Tensor, viewmats: Tensor,
+                 Ks: Tensor, width: int, height: int, sh_degree: int = 3) -> Tensor:
+        """Images [V, 3, H, W] on the GPU.
+
+        Args:
+            means: [N, 3]. quats: [N, 4] wxyz. scales: [N, 3] log. opacities: [N] logit. sh: [N, 16, 3].
+            viewmats: [V, 4, 4] world to camera. Ks: [V, 3, 3] in pixels, the principal point at the centre.
+        """
+        viewmats, Ks = viewmats.detach().float(), Ks.detach().float()
+        focal_and_centre = torch.stack([Ks[:, 0, 0], Ks[:, 1, 1], Ks[:, 0, 2], Ks[:, 1, 2]]).cpu()
+        if (focal_and_centre[2:] - torch.tensor([[width / 2], [height / 2]])).abs().max() > 0.5:
+            raise ValueError("InstantGS needs the principal point at the image's centre")
+        tan_x, tan_y = (width / (2 * focal_and_centre[0])).tolist(), (height / (2 * focal_and_centre[1])).tolist()
+        centres = -(viewmats[:, :3, :3].transpose(1, 2) @ viewmats[:, :3, 3:])[..., 0]
+        cameras = (viewmats.transpose(1, 2).contiguous(), centres.contiguous(), tan_x, tan_y, width, height, sh_degree)
+        return _Render.apply(self, cameras, means, quats, scales, opacities, sh)
+
+
+class _Render(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, renderer, cameras, means, quats, scales, opacities, sh):
+        # [V, 3, ceil(H / 2), W, 2]: the last axis holds two rows of pixels
+        pixels = renderer._engine.forward(means, quats, scales, opacities, sh, *cameras)
+        renderer._draws += 1
+        ctx.renderer, ctx.draw, ctx.height = renderer, renderer._draws, cameras[5]
+        return pixels.transpose(3, 4).flatten(2, 3)[:, :, :ctx.height].float()
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        if ctx.draw != ctx.renderer._draws:
+            raise RuntimeError("the renderer has drawn again since: call backward before the next render")
+        views, channels, height, width = grad.shape
+        # Half precision needs the scale: a mean's gradient is around one over the number of pixels
+        grad = grad * _instantgs.pixel_gradient_scale(height * width)
+        if height % 2:
+            grad = torch.cat([grad, torch.zeros_like(grad[:, :, :1])], 2)
+        grad = grad.unflatten(2, (-1, 2)).transpose(3, 4).half().contiguous()
+        return None, None, *ctx.renderer._engine.backward(grad)

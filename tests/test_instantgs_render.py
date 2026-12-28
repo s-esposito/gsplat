@@ -1,0 +1,101 @@
+"""InstantGS's renderer with gradients (gsplat/instantgs/render.py) against gsplat's. Needs BUILD_INSTANTGS=1."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from gsplat import rasterization
+
+try:
+    from gsplat.instantgs.render import Renderer
+except ImportError:
+    pytest.skip("gsplat.instantgs is not built", allow_module_level=True)
+
+if not torch.cuda.is_available():
+    pytest.skip("needs a GPU", allow_module_level=True)
+
+W, H = 321, 213  # odd, and not whole tiles
+
+
+def scene(views, n=5000):
+    g = torch.Generator("cuda").manual_seed(0)
+    rand = lambda *s: torch.rand(*s, generator=g, device="cuda")
+    means = (rand(n, 3) - 0.5) * torch.tensor([6.0, 4.0, 2.0], device="cuda") + torch.tensor([0, 0, 5.0], device="cuda")
+    sh = torch.cat([rand(n, 1, 3) * 2 - 1, (rand(n, 15, 3) - 0.5) * 0.3], 1)
+    # Several pixels wide: the renderers differ in whether a gradient goes through the pixel filter's compensation
+    gaussians = [means, rand(n, 4) - 0.5, (rand(n, 3) * 0.08 + 0.06).log(), rand(n) * 3 - 1, sh]
+    viewmats = torch.eye(4, device="cuda").repeat(views, 1, 1)
+    angle = torch.linspace(-0.2, 0.2, views)
+    viewmats[:, 0, 0], viewmats[:, 0, 2] = angle.cos(), angle.sin()
+    viewmats[:, 2, 0], viewmats[:, 2, 2] = -angle.sin(), angle.cos()
+    viewmats[:, 0, 3] = torch.linspace(-0.5, 0.5, views)
+    Ks = torch.tensor([[250.0, 0, W / 2], [0, 240.0, H / 2], [0, 0, 1]], device="cuda").repeat(views, 1, 1)
+    return gaussians, viewmats, Ks, rand(views, 3, H, W)
+
+
+def image_and_grads(render, gaussians, weight):
+    leaves = [x.clone().requires_grad_() for x in gaussians]
+    image = render(*leaves)
+    return image.detach(), torch.autograd.grad((image * weight).mean(), leaves)
+
+
+@pytest.mark.parametrize("views", [1, 3, 8])
+@pytest.mark.parametrize("sh_degree", [0, 3])
+@pytest.mark.parametrize("background", [(0.0, 0.0, 0.0), (1.0, 0.5, 0.2)])
+def test_matches_gsplat(views, sh_degree, background):
+    gaussians, viewmats, Ks, weight = scene(views)
+    colour = torch.tensor(background, device="cuda")
+
+    def gsplat_render(means, quats, scales, opacities, sh):
+        return rasterization(means, quats, scales.exp(), opacities.sigmoid(), sh, viewmats, Ks, W, H, sh_degree=sh_degree,
+                             near_plane=0.2, eps2d=0.1, rasterize_mode="antialiased", packed=False,
+                             backgrounds=colour.repeat(views, 1))[0].permute(0, 3, 1, 2)
+
+    renderer = Renderer(background, compact_box_mult=1.0, depth_scale=5.0)  # the box as wide as gsplat's
+    ours, our_grads = image_and_grads(lambda *g: renderer(*g, viewmats, Ks, W, H, sh_degree), gaussians, weight)
+    theirs, their_grads = image_and_grads(gsplat_render, gaussians, weight)
+    assert ours.shape == (views, 3, H, W)
+    assert (ours - theirs).abs().mean() < 2e-3
+    for name, x, y in zip(("means", "quats", "scales", "opacities", "sh"), our_grads, their_grads):
+        assert F.cosine_similarity(x.flatten(), y.flatten(), 0) > 0.999, name
+        assert abs(x.norm() / y.norm() - 1) < 0.02, name
+
+
+def test_draws_again_when_the_scene_outgrows_its_buffers():
+    """The renderer sizes its buffers by the draws before: much larger Gaussians need a second attempt."""
+    gaussians, viewmats, Ks, weight = scene(2)
+    renderer = Renderer(depth_scale=5.0)
+    for _ in range(5):
+        renderer(*gaussians, viewmats, Ks, W, H)
+    large = [*gaussians[:2], gaussians[2] + 1.5, *gaussians[3:]]
+    draw = lambda r: image_and_grads(lambda *g: r(*g, viewmats, Ks, W, H), large, weight)
+    (image, grads), (fresh_image, fresh_grads) = draw(renderer), draw(Renderer(depth_scale=5.0))
+    assert torch.allclose(image, fresh_image, atol=1e-3)
+    for x, y in zip(grads, fresh_grads):
+        assert F.cosine_similarity(x.flatten(), y.flatten(), 0) > 0.999
+
+
+def test_refuses_a_stale_backward_and_a_shifted_centre():
+    gaussians, viewmats, Ks, _ = scene(1)
+    renderer = Renderer(depth_scale=5.0)
+    leaves = [x.clone().requires_grad_() for x in gaussians]
+    first = renderer(*leaves, viewmats, Ks, W, H)
+    renderer(*leaves, viewmats, Ks, W, H)
+    with pytest.raises(RuntimeError, match="drawn again"):
+        first.sum().backward()
+    Ks[:, 0, 2] += 5
+    with pytest.raises(ValueError, match="principal point"):
+        renderer(*leaves, viewmats, Ks, W, H)
+
+
+@pytest.mark.parametrize("views", [1, 2])
+def test_works_before_and_after_a_training_run(views):
+    from test_instantgs import scene as training_scene
+    from gsplat import instantgs
+
+    gaussians, viewmats, Ks, _ = scene(views)
+    renderer = Renderer(depth_scale=5.0)
+    before = renderer(*gaussians, viewmats, Ks, W, H)
+    init, train_views, train_Ks, images = training_scene()
+    instantgs.train(*init, train_views, train_Ks, images)
+    assert torch.allclose(renderer(*gaussians, viewmats, Ks, W, H), before, atol=1e-3)
