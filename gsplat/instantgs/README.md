@@ -8,7 +8,7 @@ see `LICENSE`), at revision e2a14b9.
 - `schedule.py`: its `arguments/schedule.py`, unmodified.
 - `__init__.py`: ours. `train()` runs its whole training loop on given Gaussians, cameras and images.
 - `render.py` and `renderer/`: ours. `Renderer` draws a batch of views with its rasterizer and returns gradients of the
-  Gaussians for any loss. `renderer/gradients.cu` replaces the kernel that joins the end of the backward pass with Adam.
+  Gaussians for any loss, and on request the screen-space ones for density control. `renderer/gradients.cu` replaces the kernel that joins the end of the backward pass with Adam.
 - `loss.py` and `renderer/l1_ssim.cu`: ours. The usual L1 + SSIM loss (11x11 window) and its gradient in one pass.
 
 It is built only on request, and needs a GPU of compute capability 8.0 or newer:
