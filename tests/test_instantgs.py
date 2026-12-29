@@ -55,6 +55,24 @@ def test_trains_and_leaves_the_input_alone():
         assert torch.equal(x, y)
 
 
+def test_reading_the_gaussians_between_steps():
+    init, viewmats, Ks, images = scene()
+    trainer = instantgs.Trainer(*init, viewmats, Ks, images)
+    errors = []
+    for step in range(1, trainer.steps + 1):
+        trainer.step()
+        if step in (1, 200, 700, 760, trainer.steps):  # in the first steps, after a density step and in the average
+            if step == trainer.steps:
+                trainer.finish()
+            out = trainer.gaussians()
+            assert len(out.means) == len(trainer)
+            pred = render(out.means, out.quats, out.scales.exp(), out.opacities.sigmoid(), out.sh, viewmats, Ks, sh_degree=3)
+            errors.append((pred - images / 255).square().mean().item())
+    assert errors[0] > errors[1] > errors[-1] and errors[-1] < 10 ** -2.5
+    with pytest.raises(RuntimeError, match="999 steps"):
+        trainer.step()
+
+
 def test_refuses_what_it_would_get_wrong():
     init, viewmats, Ks, images = scene(views=3)
     with pytest.raises(ValueError, match="uint8"):

@@ -2,7 +2,6 @@
 
 import math
 import random
-import time
 from dataclasses import dataclass, field
 from typing import List, NamedTuple
 
@@ -98,7 +97,6 @@ class InstantGSResult(NamedTuple):
     scales: Tensor  # [N, 3] log
     opacities: Tensor  # [N] logit
     sh: Tensor  # [N, 16, 3]
-    seconds: float  # of the training loop
 
 
 def _draw_batches(plan, views: int, rng: random.Random):
@@ -142,10 +140,10 @@ def _cameras(cfg, schedule, viewmats: Tensor, Ks: Tensor, images: Tensor, rng: r
     return batches, cameras, stacked
 
 
-@torch.no_grad()
-def train(means: Tensor, quats: Tensor, scales: Tensor, opacities: Tensor, colors: Tensor, viewmats: Tensor,
-          Ks: Tensor, images: Tensor, cfg: InstantGSConfig = None, seed: int = 0) -> InstantGSResult:
-    """Train Gaussians with InstantGS.
+class Trainer:
+    """InstantGS's training of one scene, step by step: call step() `steps` times, then finish().
+
+    One trainer at a time: the engine keeps state per process.
 
     Args:
         means: [N, 3]. quats: [N, 4] wxyz. scales: [N, 3] log. opacities: [N] logit. colors: [N, 3] in [0, 1].
@@ -153,50 +151,84 @@ def train(means: Tensor, quats: Tensor, scales: Tensor, opacities: Tensor, color
         images: [V, 3, H, W] uint8.
         seed: of the views' order and the engine's sampling.
     """
-    cfg = cfg or InstantGSConfig()
-    views, channels, height, width = images.shape
-    if images.dtype != torch.uint8 or channels != 3:
-        raise ValueError(f"images must be uint8 [V, 3, H, W], got {images.dtype} {list(images.shape)}")
-    if not torch.allclose(Ks[:, :2, 2].cpu().double(), torch.tensor([width / 2, height / 2]).double(), atol=0.5):
-        raise ValueError("InstantGS needs the principal point at the image's centre")
-    centers = torch.linalg.inv(viewmats.double())[:, :3, 3]
-    extent = 1.1 * (centers - centers.mean(0)).norm(dim=-1).max().item()
-    if extent == 0:
-        raise ValueError("InstantGS scales its steps by the cameras' spread, which is 0 here")
 
-    torch.cuda.synchronize()
-    _instantgs.device.reset_rasterizer_state()
-    model = _instantgs.gaussian_model
-    points = means.detach().float().cpu().contiguous()
-    params = model.point_cloud_parameters(points, colors.detach().float().cpu().contiguous(), opacity=0.1,
-                                          sh_c0=0.5 / math.sqrt(math.pi))
-    for own, given in ((params.rotation, quats), (params.scaling, scales), (params.opacity, opacities)):
-        own.copy_(given.reshape(own.shape))
+    @torch.no_grad()
+    def __init__(self, means: Tensor, quats: Tensor, scales: Tensor, opacities: Tensor, colors: Tensor,
+                 viewmats: Tensor, Ks: Tensor, images: Tensor, cfg: InstantGSConfig = None, seed: int = 0):
+        cfg = cfg or InstantGSConfig()
+        views, channels, height, width = images.shape
+        if images.dtype != torch.uint8 or channels != 3:
+            raise ValueError(f"images must be uint8 [V, 3, H, W], got {images.dtype} {list(images.shape)}")
+        if not torch.allclose(Ks[:, :2, 2].cpu().double(), torch.tensor([width / 2, height / 2]).double(), atol=0.5):
+            raise ValueError("InstantGS needs the principal point at the image's centre")
+        centers = torch.linalg.inv(viewmats.double())[:, :3, 3]
+        extent = 1.1 * (centers - centers.mean(0)).norm(dim=-1).max().item()
+        if extent == 0:
+            raise ValueError("InstantGS scales its steps by the cameras' spread, which is 0 here")
 
-    schedule = training_schedule(cfg)
-    lrs = lambda a, b: [a ** (1 - t / cfg.iterations) * b ** (t / cfg.iterations) for t in range(cfg.iterations + 1)]
-    events = schedule.density_iterations.values()
-    structure = any(e.structure_densify for e in events)
-    storage = model.create_training_storage(
-        params, cfg, structure=structure, densification=structure or any(e.long_axis_split for e in events),
-        initial_capacity=cfg.initial_capacity,
-        xyz_lr=lrs(cfg.position_lr_init * extent, cfg.position_lr_final * extent),
-        scaling_lr=lrs(cfg.scaling_lr_init, cfg.scaling_lr_final),
-        rotation_lr=lrs(cfg.rotation_lr_init, cfg.rotation_lr_final))
-    storage.add_initial_gaussians(0, sample_bbox_faces=cfg.sample_bbox_faces, points=points.T.contiguous())
-    batches, cameras, stacked = _cameras(cfg, schedule, viewmats, Ks, images, random.Random(seed))
-    state = _instantgs.TrainingState.prepare(
-        storage, _instantgs.ActiveShDegree(0), torch.zeros(3, device="cuda"), (0.0, 0.0, 0.0), extent, cfg,
-        schedule.compile(cfg, extent), seed, 0.01 ** 2, 0.03 ** 2, batches, cameras, stacked)
+        torch.cuda.synchronize()
+        _instantgs.device.reset_rasterizer_state()
+        model = _instantgs.gaussian_model
+        points = means.detach().float().cpu().contiguous()
+        self._params = model.point_cloud_parameters(points, colors.detach().float().cpu().contiguous(), opacity=0.1,
+                                                    sh_c0=0.5 / math.sqrt(math.pi))
+        params = self._params
+        for own, given in ((params.rotation, quats), (params.scaling, scales), (params.opacity, opacities)):
+            own.copy_(given.reshape(own.shape))
 
-    torch.cuda.synchronize()
-    start = time.perf_counter()
-    for step in range(1, cfg.iterations):
-        state.train_step(step)
-        if step in schedule.density_iterations:
-            state.densify_and_prune(step)
-    state.finalize_training()  # waits for the GPU
-    seconds = time.perf_counter() - start
-    state.release_buffers()
-    return InstantGSResult(params.xyz.clone(), params.rotation.clone(), params.scaling.clone(),
-                           params.opacity.flatten().clone(), model.features(params, include_dc=True), seconds)
+        schedule = training_schedule(cfg)
+        lrs = lambda a, b: [a ** (1 - t / cfg.iterations) * b ** (t / cfg.iterations) for t in range(cfg.iterations + 1)]
+        self._density_steps = schedule.density_iterations
+        events = self._density_steps.values()
+        structure = any(e.structure_densify for e in events)
+        storage = model.create_training_storage(
+            params, cfg, structure=structure, densification=structure or any(e.long_axis_split for e in events),
+            initial_capacity=cfg.initial_capacity,
+            xyz_lr=lrs(cfg.position_lr_init * extent, cfg.position_lr_final * extent),
+            scaling_lr=lrs(cfg.scaling_lr_init, cfg.scaling_lr_final),
+            rotation_lr=lrs(cfg.rotation_lr_init, cfg.rotation_lr_final))
+        storage.add_initial_gaussians(0, sample_bbox_faces=cfg.sample_bbox_faces, points=points.T.contiguous())
+        batches, cameras, stacked = _cameras(cfg, schedule, viewmats, Ks, images, random.Random(seed))
+        self._state = _instantgs.TrainingState.prepare(
+            storage, _instantgs.ActiveShDegree(0), torch.zeros(3, device="cuda"), (0.0, 0.0, 0.0), extent, cfg,
+            schedule.compile(cfg, extent), seed, 0.01 ** 2, 0.03 ** 2, batches, cameras, stacked)
+        self.steps = cfg.iterations - 1
+        self.steps_done = 0
+
+    def __len__(self) -> int:
+        """The current number of Gaussians."""
+        return len(self._params.xyz)
+
+    def step(self) -> None:
+        """One Adam step, and the density control due after it. It doesn't wait for the GPU."""
+        if self.steps_done == self.steps:
+            raise RuntimeError(f"the schedule ends after {self.steps} steps")
+        self.steps_done += 1
+        self._state.train_step(self.steps_done)
+        if self.steps_done in self._density_steps:
+            self._state.densify_and_prune(self.steps_done)
+
+    @torch.no_grad()
+    def gaussians(self) -> InstantGSResult:
+        """A copy of the current Gaussians."""
+        if self._state is not None:
+            _instantgs.settle(self._state)
+        params = self._params
+        return InstantGSResult(params.xyz.clone(), params.rotation.clone(), params.scaling.clone(),
+                               params.opacity.flatten().clone(),
+                               _instantgs.gaussian_model.features(params, include_dc=True))
+
+    def finish(self) -> None:
+        """After the last step: put the averages of opacity and scale in place, wait for the GPU, free the buffers."""
+        self._state.finalize_training()
+        self._state.release_buffers()
+        self._state = None
+
+
+def train(*args, **kwargs) -> InstantGSResult:
+    """Train a scene with InstantGS. Takes the Trainer's arguments."""
+    trainer = Trainer(*args, **kwargs)
+    for _ in range(trainer.steps):
+        trainer.step()
+    trainer.finish()
+    return trainer.gaussians()

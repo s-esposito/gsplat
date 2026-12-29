@@ -15,6 +15,7 @@
 #include "renderer/gradients.h"
 #include "scene.h"
 #include "tensors.h"
+#include "training/training.h"
 
 namespace instantgs
 {
@@ -203,6 +204,11 @@ void bindL1Ssim(py::module_& m);  // l1_ssim.cu
 void bindRenderer(py::module_& m)
 {
 	bindL1Ssim(m);
+	// Finishes the steps launched so far, repeating those that ran out of room, so that the parameters can be read
+	m.def("settle", [](TrainingState& state) {
+		const c10::cuda::CUDAGuard guard(state.scene_args.background.device());
+		CheckPairOverflowCUDA(state.execution, state.optimizer, PairCountMode::Consume);
+	});
 	m.def("pixel_gradient_scale", &pixelGradientScale);
 	py::class_<Renderer>(m, "Renderer")
 		.def(py::init<const at::Tensor&, float, float>(), py::arg("background"), py::arg("compact_box_mult"),
