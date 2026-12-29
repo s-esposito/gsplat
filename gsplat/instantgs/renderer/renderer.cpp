@@ -142,7 +142,9 @@ struct Renderer
 		const int device = background.get_device(), B = (int)tan_x.size(), P = (int)parameters.xyz.size(0);
 		TORCH_CHECK(pixels.defined() && pixel_grads.sizes().equals(pixels.sizes()) && pixel_grads.is_contiguous()
 			&& pixel_grads.scalar_type() == at::kHalf, "pixel gradients must have the last draw's layout");
-		ReserveStateBufferCUDA(projected_grads, (int64_t)projected_grads::atomicFloats(B, P), "projected gradients");
+		// InstantGS sums the opacities' gradients over the views. Here they are apart, [B, P]: each has its own compensation
+		const auto opacity_offset = (int64_t)projected_grads::opacityOffset(B, P);
+		ReserveStateBufferCUDA(projected_grads, opacity_offset + (int64_t)B * P, "projected gradients");
 		float* const grads = projected_grads.data_ptr<float>();
 		float* const abs_grads = screen_space ? grads + projected_grads::absOffset(B, P) : nullptr;
 
@@ -161,6 +163,7 @@ struct Renderer
 
 		CudaRasterizer::clearProjectedGrads(B, P, geometry.visibility_filter_bits, grads, reinterpret_cast<float2*>(abs_grads),
 			nullptr, nullptr, nullptr, stream, nullptr);
+		projected_grads.narrow(0, opacity_offset, (int64_t)B * P).zero_();
 		if (bucket_cap != 0)
 		{
 			CudaRasterizer::setRenderBackground(device, color[0], color[1], color[2]);
@@ -171,11 +174,11 @@ struct Renderer
 			BACKWARD::render(B, image.ranges, binning.point_list, width, height,
 				{image.bucket_offsets + tiles - 1, sample.work_order, &status->order_base, &status->image_plan,
 					&status->backward_work_counter, bucket_cap},
-				max_shift, B == 1 ? 0 : P, image.bucket_offsets, sample.bucket_to_tile, sample.sampled_T_ar,
+				max_shift, 0, image.bucket_offsets, sample.bucket_to_tile, sample.sampled_T_ar,
 				geometry.means2D_conic_opacity, geometry.rgb_opacity, image.n_contrib, image.max_contrib,
 				reinterpret_cast<const __half2*>(pixels.data_ptr()), reinterpret_cast<const uint32_t*>(pixel_grads.data_ptr()),
 				reinterpret_cast<Mean2DConicColorGrad*>(grads), reinterpret_cast<float2*>(abs_grads),
-				grads + projected_grads::opacityOffset(B, P), nullptr,
+				grads + opacity_offset, nullptr,
 				variant, multiprocessorCount(device) * requireResidentBlocks(per_sm, "render backward"), 0u, stream, nullptr);
 		}
 		const auto empty = [&](at::IntArrayRef shape) { return at::empty(shape, background.options()); };

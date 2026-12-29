@@ -15,6 +15,7 @@ struct ParameterGradients
 // sh is [P, 16, 3]; out is [P rounded up to 32, kShRestRows].
 void packShRest(const float* sh, int P, signed char* out, cudaStream_t stream);
 
+// projected_grads holds the opacities' gradients per view, [B, P] from projected_grads::opacityOffset(B, P)
 void parameterGradients(const CudaRasterizer::Rasterizer::Cameras& cams,
 	const CudaRasterizer::Rasterizer::GaussianInputs& scene, int width, int height, char* geometry,
 	const float* projected_grads, const ParameterGradients& out, cudaStream_t stream);

@@ -17,13 +17,12 @@ if not torch.cuda.is_available():
 W, H = 321, 213  # odd, and not whole tiles
 
 
-def scene(views, n=5000):
+def scene(views, n=5000, size=0.06):
     g = torch.Generator("cuda").manual_seed(0)
     rand = lambda *s: torch.rand(*s, generator=g, device="cuda")
     means = (rand(n, 3) - 0.5) * torch.tensor([6.0, 4.0, 2.0], device="cuda") + torch.tensor([0, 0, 5.0], device="cuda")
     sh = torch.cat([rand(n, 1, 3) * 2 - 1, (rand(n, 15, 3) - 0.5) * 0.3], 1)
-    # Several pixels wide: the renderers differ in whether a gradient goes through the pixel filter's compensation
-    gaussians = [means, rand(n, 4) - 0.5, (rand(n, 3) * 0.08 + 0.06).log(), rand(n) * 3 - 1, sh]
+    gaussians = [means, rand(n, 4) - 0.5, ((rand(n, 3) * 1.3 + 1) * size).log(), rand(n) * 3 - 1, sh]
     viewmats = torch.eye(4, device="cuda").repeat(views, 1, 1)
     angle = torch.linspace(-0.2, 0.2, views)
     viewmats[:, 0, 0], viewmats[:, 0, 2] = angle.cos(), angle.sin()
@@ -42,8 +41,9 @@ def image_and_grads(render, gaussians, weight):
 @pytest.mark.parametrize("views", [1, 3, 8])
 @pytest.mark.parametrize("sh_degree", [0, 3])
 @pytest.mark.parametrize("background", [(0.0, 0.0, 0.0), (1.0, 0.5, 0.2)])
-def test_matches_gsplat(views, sh_degree, background):
-    gaussians, viewmats, Ks, weight = scene(views)
+@pytest.mark.parametrize("size", [0.06, 0.005])  # several pixels wide, and less than the pixel filter
+def test_matches_gsplat(views, sh_degree, background, size):
+    gaussians, viewmats, Ks, weight = scene(views, size=size)
     colour = torch.tensor(background, device="cuda")
 
     def gsplat_render(means, quats, scales, opacities, sh):

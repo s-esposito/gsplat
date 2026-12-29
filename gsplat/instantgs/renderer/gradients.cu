@@ -1,12 +1,41 @@
 // The second half of InstantGS's backward pass, from the gradients of the projected Gaussians to those of the
 // parameters. InstantGS steps Adam in the same kernel (preprocessAndStepCUDA); this one writes the gradients out.
 // It includes InstantGS's file, which is therefore not compiled on its own, to share its projection code.
+//
+// The pixel filter widens a Gaussian, and its opacity is reduced to compensate. InstantGS takes no gradient through that
+// compensation; here the gradients are exact, as gsplat's.
 #include "rasterizer/backward_step.cu"
 #include "rasterizer/buffers.h"
 #include "renderer/gradients.h"
 
 namespace
 {
+// How the filter reduces a Gaussian's opacity in one view, as computeCov2D does (forward.cu), and the loss's gradient of
+// the filtered covariance's inverse that goes through it. dL_dopacity is that of the reduced opacity.
+__device__ __forceinline__ float compensationGradient(const float3 mean, const vec3 scale, const mat3& R,
+	const ViewIntrinsics& intrinsics, const float* viewmatrix, const float opacity, const float dL_dopacity,
+	float3& dL_dconic)
+{
+	const float3 view = transformPoint4x3(mean, viewmatrix);
+	const float inv_z = rcpApprox(view.z);
+	const float3 clamped = clampCovarianceMean(perspectiveRatios(view, inv_z), view.z, intrinsics);
+	const float3 cov = projectCov(clamped, inv_z, intrinsics, scale, R, viewmatrix).entries();
+	constexpr float kDeterminantFloor = 1e-6f;
+	const float det = cov.x * cov.z - cov.y * cov.y;
+	const float a = cov.x + kFilterVariance, b = cov.y, c = cov.z + kFilterVariance;
+	const float inv_det = det > kDeterminantFloor ? 1.0f / det : 0.0f, inv_filtered = 1.0f / (a * c - b * b);
+	const float compensation = sqrtf(max(det, kDeterminantFloor) * inv_filtered);
+	// The gradient of the covariance as a symmetric matrix [x y; y z], then -C [x y; y z] C for the inverse of C
+	const float weight = 0.5f * dL_dopacity * opacity * compensation;
+	const float x = weight * (cov.z * inv_det - c * inv_filtered), z = weight * (cov.x * inv_det - a * inv_filtered);
+	const float y = weight * b * (inv_filtered - inv_det);
+	const float ax = a * x + b * y, ay = a * y + b * z, bx = b * x + c * y, by = b * y + c * z;
+	dL_dconic.x -= ax * a + ay * b;
+	dL_dconic.y -= ax * b + ay * c;
+	dL_dconic.z -= bx * b + by * c;
+	return compensation;
+}
+
 template<int B>
 __global__ void parameterGradientsCUDA(const int P, const int degree, const float3* __restrict__ means,
 	const uint32_t* __restrict__ visibility, const vec3* __restrict__ scales, const vec4* __restrict__ rotations,
@@ -35,6 +64,7 @@ __global__ void parameterGradientsCUDA(const int P, const int degree, const floa
 		const float3 mean = means[idx];
 		const GaussianActivations act = activateGaussian(scales[idx], loadRotation(rotations, idx));
 		const mat3 R = quatToRotation(act.rotation);
+		const float opacity = sigmoidApprox(opacities[idx]);
 		mat3 grad_scaled_rotation(0.0f);
 		#pragma unroll 1
 		for (int v = 0; v < B; ++v)
@@ -42,8 +72,12 @@ __global__ void parameterGradientsCUDA(const int P, const int degree, const floa
 			if (!viewVisible(views, v))
 				continue;
 			const Mean2DConicColorGrad* const grads = projected + (size_t)P * v;
-			const float3 g = computeCov2DBackward(idx, mean, act.scale, R, intrinsics.view[v], viewmatrix + 16 * v, grads,
-				meanGrad2D(grads, idx), grad_scaled_rotation);
+			Mean2DConicColorGrad exact = grads[idx];
+			const float dL_dopacity_v = dL_dopacity[(size_t)P * v + idx];
+			grad_opacity += dL_dopacity_v * compensationGradient(mean, act.scale, R, intrinsics.view[v], viewmatrix + 16 * v,
+				opacity, dL_dopacity_v, exact.dL_dconic2D);
+			const float3 g = computeCov2DBackward(0, mean, act.scale, R, intrinsics.view[v], viewmatrix + 16 * v, &exact,
+				exact.dL_dmean2D, grad_scaled_rotation);
 			grad_mean += vec3(g.x, g.y, g.z);
 			const vec3 color = colorGradient(grads, clamped_bits + v * words, B * words, idx);
 			grad_sh[0] += SH_C0 * color;
@@ -56,8 +90,7 @@ __global__ void parameterGradientsCUDA(const int P, const int degree, const floa
 			forEachRestCoefficient(degree, [&](int k) { grad_sh[1 + k] += shRestBasis(k, d) * color; });
 		}
 		scaleRotationGrad(act, R, grad_scaled_rotation, grad_scale, grad_rotation);
-		const float opacity = sigmoidApprox(opacities[idx]);
-		grad_opacity = dL_dopacity[idx] * (1.0f - opacity) * opacity;
+		grad_opacity *= (1.0f - opacity) * opacity;
 	}
 	out.means[idx] = {grad_mean.x, grad_mean.y, grad_mean.z};
 	out.scales[idx] = {grad_scale.x, grad_scale.y, grad_scale.z};

@@ -10,8 +10,8 @@ class Renderer:
     """Renders batches of up to 8 views of raw Gaussians, differentiable with respect to the Gaussians.
 
     It keeps the state of its last draw only: call backward before the next render and before changing the Gaussians in
-    place. As in InstantGS's training, SH bands 1 to 3 are rounded to 8 bits, no gradient goes through the opacity's
-    compensation for the pixel filter, and InstantGS's near plane (0.2) and pixel filter (a variance of 0.1) are fixed.
+    place. As in InstantGS's training, SH bands 1 to 3 are rounded to 8 bits, and the near plane (0.2) and pixel filter
+    (a variance of 0.1) are fixed. Unlike there, the gradients include the opacity's compensation for that filter.
 
     Args:
         background: [3]. compact_box_mult: how far a Gaussian's box reaches, 0.25 in InstantGS's Mip-NeRF 360 settings.
