@@ -141,7 +141,7 @@ def _cameras(cfg, schedule, viewmats: Tensor, Ks: Tensor, images: Tensor, rng: r
 
 
 class Trainer:
-    """InstantGS's training of one scene, step by step: call step() `steps` times, then finish().
+    """InstantGS's training of one scene, step by step: call step() `steps` times, then finish() and release().
 
     One trainer at a time: the engine keeps state per process.
 
@@ -219,8 +219,12 @@ class Trainer:
                                _instantgs.gaussian_model.features(params, include_dc=True))
 
     def finish(self) -> None:
-        """After the last step: put the averages of opacity and scale in place, wait for the GPU, free the buffers."""
+        """After the last step: put the averages of opacity and scale in place and wait for the GPU. InstantGS's own
+        training time ends here."""
         self._state.finalize_training()
+
+    def release(self) -> None:
+        """After finish(): free the training buffers. The Gaussians stay."""
         self._state.release_buffers()
         self._state = None
 
@@ -231,4 +235,5 @@ def train(*args, **kwargs) -> InstantGSResult:
     for _ in range(trainer.steps):
         trainer.step()
     trainer.finish()
+    trainer.release()
     return trainer.gaussians()
