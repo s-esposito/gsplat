@@ -132,8 +132,10 @@ struct Renderer
 		return at::from_blob(const_cast<uint32_t*>(words), {B, visibilityWords(P)}, background.options().dtype(at::kInt)).clone();
 	}
 
-	// The loss's gradient of the last draw's pixels, in their layout and times pixelGradientScale(H * W)
-	std::vector<at::Tensor> backward(const at::Tensor& pixel_grads)
+	// The loss's gradient of the last draw's pixels, in their layout and times pixelGradientScale(H * W). With
+	// screen_space also two [B, P, 2]: the gradient of each view's projected means in [-1, 1] across the image, then the
+	// sum over the pixels of its absolute value. Both are undefined where visibility() is false.
+	std::vector<at::Tensor> backward(const at::Tensor& pixel_grads, bool screen_space)
 	{
 		const c10::cuda::CUDAGuard guard(background.device());
 		const auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -142,6 +144,7 @@ struct Renderer
 			&& pixel_grads.scalar_type() == at::kHalf, "pixel gradients must have the last draw's layout");
 		ReserveStateBufferCUDA(projected_grads, (int64_t)projected_grads::atomicFloats(B, P), "projected gradients");
 		float* const grads = projected_grads.data_ptr<float>();
+		float* const abs_grads = screen_space ? grads + projected_grads::absOffset(B, P) : nullptr;
 
 		auto geometry_cursor = reinterpret_cast<std::uintptr_t>(scratch.geom.data_ptr());
 		auto binning_cursor = reinterpret_cast<std::uintptr_t>(scratch.binning.data_ptr());
@@ -156,12 +159,12 @@ struct Renderer
 			image_cursor, CudaRasterizer::contributorWords(B, width, height), tiles, B == 1);
 		const auto sample = CudaRasterizer::SampleState::fromChunk(sample_cursor, bucket_cap);
 
-		CudaRasterizer::clearProjectedGrads(B, P, geometry.visibility_filter_bits, grads, nullptr, nullptr, nullptr, nullptr,
-			stream, nullptr);
+		CudaRasterizer::clearProjectedGrads(B, P, geometry.visibility_filter_bits, grads, reinterpret_cast<float2*>(abs_grads),
+			nullptr, nullptr, nullptr, stream, nullptr);
 		if (bucket_cap != 0)
 		{
 			CudaRasterizer::setRenderBackground(device, color[0], color[1], color[2]);
-			const auto variant = BACKWARD::launchedRenderVariant(device, RenderVariant::kPlain);
+			const auto variant = BACKWARD::launchedRenderVariant(device, renderVariant(screen_space, false));
 			int per_sm = 0;
 			requireCuda(BACKWARD::queryBucketOccupancy(B, variant, max_shift, per_sm), "render backward occupancy query");
 			auto* const status = bucketStatusTail(image.bucket_scan_status, tiles);
@@ -171,7 +174,8 @@ struct Renderer
 				max_shift, B == 1 ? 0 : P, image.bucket_offsets, sample.bucket_to_tile, sample.sampled_T_ar,
 				geometry.means2D_conic_opacity, geometry.rgb_opacity, image.n_contrib, image.max_contrib,
 				reinterpret_cast<const __half2*>(pixels.data_ptr()), reinterpret_cast<const uint32_t*>(pixel_grads.data_ptr()),
-				reinterpret_cast<Mean2DConicColorGrad*>(grads), nullptr, grads + projected_grads::opacityOffset(B, P), nullptr,
+				reinterpret_cast<Mean2DConicColorGrad*>(grads), reinterpret_cast<float2*>(abs_grads),
+				grads + projected_grads::opacityOffset(B, P), nullptr,
 				variant, multiprocessorCount(device) * requireResidentBlocks(per_sm, "render backward"), 0u, stream, nullptr);
 		}
 		const auto empty = [&](at::IntArrayRef shape) { return at::empty(shape, background.options()); };
@@ -179,6 +183,14 @@ struct Renderer
 		parameterGradients(cameras(), gaussians(), width, height, reinterpret_cast<char*>(scratch.geom.data_ptr()), grads,
 			{(float3*)out[0].data_ptr(), (float3*)out[2].data_ptr(), (float4*)out[1].data_ptr(), out[3].data_ptr<float>(),
 				(float4*)out[4].data_ptr()}, stream);
+		if (screen_space)
+		{
+			constexpr int kMeanOffset = offsetof(Mean2DConicColorGrad, dL_dmean2D) / sizeof(float);
+			out.push_back(projected_grads.narrow(0, 0, (int64_t)B * P * projected_grads::kRecordFloats).view({B, P, -1})
+				.narrow(2, kMeanOffset, 2).clone());
+			out.push_back(projected_grads.narrow(0, (int64_t)projected_grads::absOffset(B, P), (int64_t)B * P * 2)
+				.view({B, P, 2}).clone());
+		}
 		return out;
 	}
 };

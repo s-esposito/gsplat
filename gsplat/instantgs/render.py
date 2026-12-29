@@ -23,12 +23,15 @@ class Renderer:
         self._draws = 0
 
     def __call__(self, means: Tensor, quats: Tensor, scales: Tensor, opacities: Tensor, sh: Tensor, viewmats: Tensor,
-                 Ks: Tensor, width: int, height: int, sh_degree: int = 3) -> Tensor:
+                 Ks: Tensor, width: int, height: int, sh_degree: int = 3, means2d: Tensor | None = None) -> Tensor:
         """Images [V, 3, H, W] on the GPU.
 
         Args:
             means: [N, 3]. quats: [N, 4] wxyz. scales: [N, 3] log. opacities: [N] logit. sh: [N, 16, 3].
             viewmats: [V, 4, 4] world to camera. Ks: [V, 3, 3] in pixels, the principal point at the centre.
+            means2d: [V, N, 2] or [1, V, N, 2], values unused. Its gradient is that of the projected means, and backward also puts the
+                sum over the pixels of that gradient's absolute value in means2d.absgrad. As gsplat's, but for positions
+                in [-1, 1] across the image instead of pixels: W / 2 and H / 2 times larger.
         """
         viewmats, Ks = viewmats.detach().float(), Ks.detach().float()
         focal_and_centre = torch.stack([Ks[:, 0, 0], Ks[:, 1, 1], Ks[:, 0, 2], Ks[:, 1, 2]]).cpu()
@@ -38,7 +41,7 @@ class Renderer:
         centres = -(viewmats[:, :3, :3].transpose(1, 2) @ viewmats[:, :3, 3:])[..., 0]
         cameras = (viewmats.transpose(1, 2).contiguous(), centres.contiguous(), tan_x, tan_y, width, height, sh_degree)
         self._points = len(means)
-        return _Render.apply(self, cameras, means, quats, scales, opacities, sh)
+        return _Render.apply(self, cameras, means, quats, scales, opacities, sh, means2d)
 
     def visibility(self) -> Tensor:
         """[V, N] bool: the Gaussians each view of the last draw kept, neither culled nor off the image."""
@@ -49,11 +52,11 @@ class Renderer:
 
 class _Render(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, renderer, cameras, means, quats, scales, opacities, sh):
+    def forward(ctx, renderer, cameras, means, quats, scales, opacities, sh, means2d):
         # [V, 3, ceil(H / 2), W, 2]: the last axis holds two rows of pixels
         pixels = renderer._engine.forward(means, quats, scales, opacities, sh, *cameras)
         renderer._draws += 1
-        ctx.renderer, ctx.draw, ctx.height = renderer, renderer._draws, cameras[5]
+        ctx.renderer, ctx.draw, ctx.height, ctx.means2d = renderer, renderer._draws, cameras[5], means2d
         return pixels.transpose(3, 4).flatten(2, 3)[:, :, :ctx.height].float()
 
     @staticmethod
@@ -67,4 +70,9 @@ class _Render(torch.autograd.Function):
         if height % 2:
             grad = torch.cat([grad, torch.zeros_like(grad[:, :, :1])], 2)
         grad = grad.unflatten(2, (-1, 2)).transpose(3, 4).half().contiguous()
-        return None, None, *ctx.renderer._engine.backward(grad)
+        if ctx.means2d is None:
+            return None, None, *ctx.renderer._engine.backward(grad, False), None
+        *grads, grad2d, absgrad = ctx.renderer._engine.backward(grad, True)
+        visible = ctx.renderer.visibility()[..., None]
+        ctx.means2d.absgrad = (absgrad * visible).view(ctx.means2d.shape)
+        return None, None, *grads, (grad2d * visible).view(ctx.means2d.shape)

@@ -62,6 +62,29 @@ def test_matches_gsplat(views, sh_degree, background):
         assert abs(x.norm() / y.norm() - 1) < 0.02, name
 
 
+@pytest.mark.parametrize("views", [1, 3])
+def test_screen_space_gradients_match_gsplat(views):
+    gaussians, viewmats, Ks, weight = scene(views)
+    leaves = [x.clone().requires_grad_() for x in gaussians]
+    means, quats, scales, opacities, sh = leaves
+    image, _, info = rasterization(means, quats, scales.exp(), opacities.sigmoid(), sh, viewmats, Ks, W, H, sh_degree=3,
+                                   near_plane=0.2, eps2d=0.1, rasterize_mode="antialiased", packed=False, absgrad=True)
+    theirs, = torch.autograd.grad((image.permute(0, 3, 1, 2) * weight).mean(), info["means2d"])
+
+    renderer = Renderer(compact_box_mult=1.0, depth_scale=5.0)
+    means2d = torch.zeros(views, len(means), 2, device="cuda", requires_grad=True)
+    plain = image_and_grads(lambda *g: renderer(*g, viewmats, Ks, W, H), gaussians, weight)[1]
+    loss = (renderer(*leaves, viewmats, Ks, W, H, means2d=means2d) * weight).mean()
+    ours, *grads = torch.autograd.grad(loss, [means2d, *leaves])
+    to_unit = torch.tensor([W / 2, H / 2], device="cuda")  # gsplat's are per pixel
+    for x, y in ((ours, theirs), (means2d.absgrad, info["means2d"].absgrad)):
+        y = y.reshape(x.shape) * to_unit
+        assert F.cosine_similarity(x.flatten(), y.flatten(), 0) > 0.999
+        assert abs(x.norm() / y.norm() - 1) < 0.02
+    for x, y in zip(grads, plain):  # asking for them doesn't change the others
+        assert torch.allclose(x, y, rtol=1e-3, atol=1e-7 + 1e-3 * y.abs().max().item())
+
+
 def test_draws_again_when_the_scene_outgrows_its_buffers():
     """The renderer sizes its buffers by the draws before: much larger Gaussians need a second attempt."""
     gaussians, viewmats, Ks, weight = scene(2)
