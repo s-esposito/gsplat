@@ -9,9 +9,10 @@ from . import _instantgs
 class Renderer:
     """Renders batches of up to 8 views of raw Gaussians, differentiable with respect to the Gaussians.
 
-    It keeps the state of its last draw only: call backward before the next render and before changing the Gaussians in
-    place. As in InstantGS's training, SH bands 1 to 3 are rounded to 8 bits, and the near plane (0.2) and pixel filter
-    (a variance of 0.1) are fixed. Unlike there, the gradients include the opacity's compensation for that filter.
+    It keeps the state of its last draw only: the backward of an earlier one draws it again first. That needs the
+    Gaussians as they were, so don't change them in place before the backward. As in InstantGS's training, SH bands 1 to
+    3 are rounded to 8 bits, and the near plane (0.2) and pixel filter (a variance of 0.1) are fixed. Unlike there, the
+    gradients include the opacity's compensation for that filter.
 
     Args:
         background: [3]. compact_box_mult: how far a Gaussian's box reaches, 0.25 in InstantGS's Mip-NeRF 360 settings.
@@ -40,8 +41,13 @@ class Renderer:
         tan_x, tan_y = (width / (2 * focal_and_centre[0])).tolist(), (height / (2 * focal_and_centre[1])).tolist()
         centres = -(viewmats[:, :3, :3].transpose(1, 2) @ viewmats[:, :3, 3:])[..., 0]
         cameras = (viewmats.transpose(1, 2).contiguous(), centres.contiguous(), tan_x, tan_y, width, height, sh_degree)
-        self._points = len(means)
         return _Render.apply(self, cameras, means, quats, scales, opacities, sh, means2d)
+
+    def _draw(self, cameras, gaussians) -> Tensor:
+        """[V, 3, ceil(H / 2), W, 2]: the last axis holds two rows of pixels."""
+        self._draws += 1
+        self._points = len(gaussians[0])
+        return self._engine.forward(*gaussians, *cameras)
 
     def visibility(self) -> Tensor:
         """[V, N] bool: the Gaussians each view of the last draw kept, neither culled nor off the image."""
@@ -53,17 +59,18 @@ class Renderer:
 class _Render(torch.autograd.Function):
     @staticmethod
     def forward(ctx, renderer, cameras, means, quats, scales, opacities, sh, means2d):
-        # [V, 3, ceil(H / 2), W, 2]: the last axis holds two rows of pixels
-        pixels = renderer._engine.forward(means, quats, scales, opacities, sh, *cameras)
-        renderer._draws += 1
-        ctx.renderer, ctx.draw, ctx.height, ctx.means2d = renderer, renderer._draws, cameras[5], means2d
-        return pixels.transpose(3, 4).flatten(2, 3)[:, :, :ctx.height].float()
+        gaussians = means, quats, scales, opacities, sh
+        pixels = renderer._draw(cameras, gaussians)
+        ctx.save_for_backward(*gaussians)
+        ctx.renderer, ctx.draw, ctx.cameras, ctx.means2d = renderer, renderer._draws, cameras, means2d
+        return pixels.transpose(3, 4).flatten(2, 3)[:, :, :cameras[5]].float()
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         if ctx.draw != ctx.renderer._draws:
-            raise RuntimeError("the renderer has drawn again since: call backward before the next render")
+            ctx.renderer._draw(ctx.cameras, ctx.saved_tensors)
+            ctx.draw = ctx.renderer._draws
         views, channels, height, width = grad.shape
         # Half precision needs the scale: a mean's gradient is around one over the number of pixels
         grad = grad * _instantgs.pixel_gradient_scale(height * width)

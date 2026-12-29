@@ -99,17 +99,44 @@ def test_draws_again_when_the_scene_outgrows_its_buffers():
         assert F.cosine_similarity(x.flatten(), y.flatten(), 0) > 0.999
 
 
-def test_refuses_a_stale_backward_and_a_shifted_centre():
+def test_backward_of_earlier_renders():
+    """As in meta-training: several renders open, of different views and numbers of Gaussians, then one backward."""
+    gaussians, viewmats, Ks, weight = scene(3)
+    shared = Renderer(depth_scale=5.0)
+
+    def grads(renderers):
+        leaves = [x.clone().requires_grad_() for x in gaussians]
+        loss, points2d = 0, []
+        for k, renderer in enumerate(renderers):
+            n, views = 5000 - 1000 * k, slice(0, 3 - k)
+            points2d.append(torch.zeros(3 - k, n, 2, device="cuda", requires_grad=True))
+            image = renderer(*(x[:n] * (1 + 0.01 * k) for x in leaves), viewmats[views], Ks[views], W, H,
+                             means2d=points2d[-1])
+            loss = loss + (image * weight[views]).mean()
+        found = torch.autograd.grad(loss, [*leaves, *points2d])
+        return [*found, *(x.absgrad for x in points2d)]
+
+    for x, y in zip(grads([shared] * 3), grads([Renderer(depth_scale=5.0) for _ in range(3)])):
+        assert torch.allclose(x, y, rtol=1e-3, atol=1e-7 + 1e-3 * y.abs().max().item())
+
+
+def test_refuses_gaussians_changed_before_a_second_draw():
     gaussians, viewmats, Ks, _ = scene(1)
     renderer = Renderer(depth_scale=5.0)
     leaves = [x.clone().requires_grad_() for x in gaussians]
     first = renderer(*leaves, viewmats, Ks, W, H)
     renderer(*leaves, viewmats, Ks, W, H)
-    with pytest.raises(RuntimeError, match="drawn again"):
+    with torch.no_grad():
+        leaves[0] += 0.1
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         first.sum().backward()
+
+
+def test_refuses_a_shifted_centre():
+    gaussians, viewmats, Ks, _ = scene(1)
     Ks[:, 0, 2] += 5
     with pytest.raises(ValueError, match="principal point"):
-        renderer(*leaves, viewmats, Ks, W, H)
+        Renderer(depth_scale=5.0)(*gaussians, viewmats, Ks, W, H)
 
 
 @pytest.mark.parametrize("views", [1, 2])
