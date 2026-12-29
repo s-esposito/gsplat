@@ -99,7 +99,7 @@ class InstantGSResult(NamedTuple):
     sh: Tensor  # [N, 16, 3]
 
 
-def _draw_batches(plan, views: int, rng: random.Random):
+def draw_batches(plan, views: int, rng: random.Random):
     """The views of every step: passes over all of them in random order, no view twice in a step."""
     shuffled = lambda: rng.sample(range(views), views)
     left = shuffled()
@@ -130,7 +130,7 @@ def _cameras(cfg, schedule, viewmats: Tensor, Ks: Tensor, images: Tensor, rng: r
     tan = torch.stack([width / (2 * Ks[:, 0, 0]), height / (2 * Ks[:, 1, 1])], 1).tolist()
 
     batches, used = [], {}
-    for step, batch in _draw_batches(schedule.iteration_plan, views, rng):
+    for step, batch in draw_batches(schedule.iteration_plan, views, rng):
         level = schedule.iteration_plan[step][1]
         batches.append((step, [used.setdefault((level, row), len(used)) for row in batch]))
     cameras = []

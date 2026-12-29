@@ -89,9 +89,9 @@ def test_draws_every_view_once_per_pass():
     import random
 
     plan = [(4, 0)] * 12
-    batches = instantgs._draw_batches(plan, 10, random.Random(0))
+    batches = instantgs.draw_batches(plan, 10, random.Random(0))
     assert [step for step, _ in batches] == list(range(1, 11))
     drawn = [row for _, batch in batches for row in batch]
     assert all(len(set(batch)) == 4 for _, batch in batches)
     assert all(drawn.count(row) == 4 for row in range(10))
-    assert all(len(b) == 3 for _, b in instantgs._draw_batches(plan, 3, random.Random(0)))
+    assert all(len(b) == 3 for _, b in instantgs.draw_batches(plan, 3, random.Random(0)))
