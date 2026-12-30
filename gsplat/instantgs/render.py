@@ -29,17 +29,20 @@ class Renderer:
 
         Args:
             means: [N, 3]. quats: [N, 4] wxyz. scales: [N, 3] log. opacities: [N] logit. sh: [N, 16, 3].
-            viewmats: [V, 4, 4] world to camera. Ks: [V, 3, 3] in pixels, the principal point at the centre.
+            viewmats: [V, 4, 4] world to camera. Ks: [V, 3, 3] in pixels.
             means2d: [V, N, 2] or [1, V, N, 2], values unused. Its gradient is that of the projected means, and backward
                 also puts the sum over the pixels of that gradient's absolute value in means2d.absgrad. As gsplat's, but
                 for positions in [-1, 1] across the image instead of pixels: W / 2 and H / 2 times larger.
         """
         viewmats, Ks = viewmats.detach().float(), Ks.detach().float()
         focal_and_centre = torch.stack([Ks[:, 0, 0], Ks[:, 1, 1], Ks[:, 0, 2], Ks[:, 1, 2]]).cpu()
-        if (focal_and_centre[2:] - torch.tensor([[width / 2], [height / 2]])).abs().max() > 0.5:
-            raise ValueError("InstantGS needs the principal point at the image's centre")
-        tan_x, tan_y = (width / (2 * focal_and_centre[0])).tolist(), (height / (2 * focal_and_centre[1])).tolist()
+        focal, off_centre = focal_and_centre[:2], focal_and_centre[2:] - torch.tensor([[width / 2], [height / 2]])
+        tan_x, tan_y = (width / (2 * focal[0])).tolist(), (height / (2 * focal[1])).tolist()
         centres = -(viewmats[:, :3, :3].transpose(1, 2) @ viewmats[:, :3, 3:])[..., 0]
+        if off_centre.abs().max() > 0.01:
+            # The engine puts the principal point at the image's centre. Shearing the view moves it, exactly
+            shear = (off_centre / focal).T[..., None].to(viewmats)
+            viewmats = torch.cat([viewmats[:, :2] + shear * viewmats[:, 2:3], viewmats[:, 2:]], 1)
         cameras = (viewmats.transpose(1, 2).contiguous(), centres.contiguous(), tan_x, tan_y, width, height, sh_degree)
         return _Render.apply(self, cameras, means, quats, scales, opacities, sh, means2d)
 

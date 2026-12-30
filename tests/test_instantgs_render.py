@@ -42,8 +42,10 @@ def image_and_grads(render, gaussians, weight):
 @pytest.mark.parametrize("sh_degree", [0, 3])
 @pytest.mark.parametrize("background", [(0.0, 0.0, 0.0), (1.0, 0.5, 0.2)])
 @pytest.mark.parametrize("size", [0.06, 0.005])  # several pixels wide, and less than the pixel filter
-def test_matches_gsplat(views, sh_degree, background, size):
+@pytest.mark.parametrize("off_centre", [(0.0, 0.0), (0.5, 0.0), (-40.0, 25.0)])  # the principal point, in pixels
+def test_matches_gsplat(views, sh_degree, background, size, off_centre):
     gaussians, viewmats, Ks, weight = scene(views, size=size)
+    Ks[:, :2, 2] += torch.tensor(off_centre, device="cuda")
     colour = torch.tensor(background, device="cuda")
 
     def gsplat_render(means, quats, scales, opacities, sh):
@@ -130,13 +132,6 @@ def test_refuses_gaussians_changed_before_a_second_draw():
         leaves[0] += 0.1
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         first.sum().backward()
-
-
-def test_refuses_a_shifted_centre():
-    gaussians, viewmats, Ks, _ = scene(1)
-    Ks[:, 0, 2] += 5
-    with pytest.raises(ValueError, match="principal point"):
-        Renderer(depth_scale=5.0)(*gaussians, viewmats, Ks, W, H)
 
 
 @pytest.mark.parametrize("views", [1, 2])
